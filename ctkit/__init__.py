@@ -13,6 +13,15 @@ Quick start — construct a cohort or a scan, then call the steps on it::
     data = ctkit.Dataset("data/raw")
     data.filter(min_slices=25).process("tcga-kirc", out_dir="data/processed")
 
+Downloading returns the cohort, so fetching and processing is one line::
+
+    ctkit.download("tcga-kirc", "data/raw", limit=20).process("tcga-kirc",
+                                                              out_dir="data/processed")
+
+and :func:`download_series` is the same thing for a single SeriesInstanceUID::
+
+    ctkit.download_series(uid).process("tcga-kirc").save("data/processed/case.nii.gz")
+
 The same steps chain on one scan, modifying it in place::
 
     scan = ctkit.RadiologyImage("case/imaging.nii.gz", mask="case/segmentation.nii.gz")
@@ -64,7 +73,7 @@ from .qc import QCCriteria, QCResult, check_series_metadata, check_volume
 
 if TYPE_CHECKING:  # pragma: no cover
     from . import features, segmentation
-    from .tcia import download, list_collections
+    from .tcia import download, download_series, list_collections
 
 __all__ = [
     "__version__",
@@ -95,6 +104,7 @@ __all__ = [
     "check_series_metadata",
     # data access
     "download",
+    "download_series",
     "download_supplementary",
     "list_collections",
     "list_datasets",
@@ -121,6 +131,7 @@ __all__ = [
 #: in `requests`, `pyradiomics` or `matplotlib`.
 _LAZY = {
     "download": ("tcia", "download"),
+    "download_series": ("tcia", "download_series"),
     "download_supplementary": ("tcia", "download_supplementary"),
     "list_collections": ("tcia", "list_collections"),
     "download_with_nbia_retriever": ("tcia", "download_with_nbia_retriever"),

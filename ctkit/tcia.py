@@ -22,10 +22,13 @@ import subprocess
 import tempfile
 import time
 import zipfile
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 from .datasets import SUPPLEMENTARY_DOWNLOADS, collection_for, get_dataset_info, normalize_name
 from .qc import QCCriteria, check_series_metadata
+
+if TYPE_CHECKING:  # pragma: no cover - import only for annotations
+    from .image import RadiologyImage
 
 logger = logging.getLogger(__name__)
 
@@ -111,25 +114,42 @@ def get_series(
 
 def download_series(
     series_uid: str,
-    out_dir: str,
+    out_dir: str = ".",
     convert: bool = True,
     series_id: Optional[str] = None,
     overwrite: bool = False,
-) -> Optional[str]:
-    """Download one series and write it as NIfTI (or raw DICOM).
+) -> "RadiologyImage":
+    """Download one series and return it as a :class:`~.image.RadiologyImage`.
 
-    Returns the path written, or ``None`` if it already existed.
+    The single-series counterpart of :func:`download`, which takes a collection
+    and returns a :class:`~.dataset.Dataset`. Both return something the pipeline
+    steps chain onto, so fetching and processing one scan is one line::
+
+        ctkit.download_series(uid).process("tcga-kirc").save("processed/case.nii.gz")
+
+    The series is written to ``out_dir/<series_id>/imaging.nii.gz`` (or, with
+    ``convert=False``, to a directory of DICOM slices). The returned image is
+    lazy: it knows where its pixels are and reads them on first use, so a caller
+    that only wants the download pays nothing for the load.
+
+    Re-running returns the series already on disk rather than fetching it again;
+    pass ``overwrite=True`` to force a new download.
     """
+    from .image import RadiologyImage
+
     series_id = series_id or series_uid
     case_dir = os.path.join(out_dir, series_id)
     target = os.path.join(case_dir, "imaging.nii.gz" if convert else "")
 
+    def loaded(path: str) -> "RadiologyImage":
+        return RadiologyImage(path, series_id=series_id, lazy=True)
+
     if convert and os.path.exists(target) and not overwrite:
         logger.debug("%s already downloaded", series_id)
-        return None
+        return loaded(target)
     if not convert and os.path.isdir(case_dir) and os.listdir(case_dir) and not overwrite:
         logger.debug("%s already downloaded", series_id)
-        return None
+        return loaded(case_dir)
 
     with tempfile.TemporaryDirectory(prefix="ctkit_dl_") as tmp:
         archive_path = os.path.join(tmp, "series.zip")
@@ -156,12 +176,12 @@ def download_series(
         if not convert:
             for name in os.listdir(extracted):
                 shutil.move(os.path.join(extracted, name), os.path.join(case_dir, name))
-            return case_dir
+            return loaded(case_dir)
 
         from .io import dicom_to_nifti, save_image
 
         image = dicom_to_nifti(extracted)
-        return save_image(image, target)
+        return loaded(save_image(image, target))
 
 
 def download(
@@ -250,8 +270,10 @@ def download(
     logger.info("Downloading %d series to %s", len(series), out_dir)
     failures = []
 
-    def fetch(row) -> Optional[str]:
-        return download_series(
+    def fetch(row) -> None:
+        # The image `download_series` hands back is lazy, and the cohort is
+        # rebuilt from the directory below, so nothing here holds pixel data.
+        download_series(
             row["SeriesInstanceUID"],
             out_dir,
             convert=convert,
