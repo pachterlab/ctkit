@@ -3,7 +3,7 @@ tcia_dataset_to_info = {
     "tcga-kirc": {
         "project": "tcga",
         "cancer_organ": "kidney",
-        "cancer_type": "clear cell renal clear cell carcinoma",
+        "cancer_type": "clear cell renal cell carcinoma",
         "ONCOTREE_CODE": "KIDNEY",
         "manifest_url": None,  # None for default
         "metadata_url": None,  # None for default
