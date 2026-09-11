@@ -105,13 +105,9 @@ def main():
     parser.add_argument("--dpi", type=int, default=300)
     args = parser.parse_args()
 
-    case = os.path.join(args.work_dir, "series")
-    if not os.path.isdir(case):
-        ctkit.tcia.download_series(args.series, args.work_dir, convert=True,
-                                   series_id="series")
-    source = os.path.join(case, "imaging.nii.gz")
-
-    base = RadiologyImage(source, series_id="series")
+    # Returns what is already on disk if this has been run before.
+    base = ctkit.download_series(args.series, args.work_dir, series_id="series")
+    source = base.source
     print(f"stored as {base.orientation}, shape {base.shape}, "
           f"spacing {tuple(round(float(s), 2) for s in base.spacing)}")
     z = args.z if args.z is not None else int(args.z_fraction * base.shape[2])

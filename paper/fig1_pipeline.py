@@ -216,10 +216,11 @@ def main():
 
     # ---- 1. download (DICOM, unconverted, so conversion can be timed on its own)
     with Cost(dicom_dir) as cost:
-        # `download` takes a collection; this is the single-series entry point,
-        # which lives on the `tcia` submodule rather than the top-level package.
-        ctkit.tcia.download_series(args.series, dicom_dir, convert=False,
-                                   series_id="series")
+        # `download` takes a collection; this is the single-series entry point.
+        # `convert=False` keeps the DICOM slices, so the conversion below is a
+        # step of its own with a cost of its own rather than part of the fetch.
+        ctkit.download_series(args.series, dicom_dir, convert=False,
+                              series_id="series")
     rows.append(cost.row("download"))
 
     raw_dicom = os.path.join(dicom_dir, "series")
