@@ -1,0 +1,8 @@
+# Extras these scripts need on top of `pip install 'ctkit[all]'`.
+
+# fig1_pipeline.py: peak memory of the process tree, sampled while a step runs.
+# Without it the time and storage columns are still measured.
+psutil
+
+# fig4_kirc/: the 3D CNN. Not needed to draw Figure 4 from the committed table.
+torch
