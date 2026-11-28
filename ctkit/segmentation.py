@@ -19,6 +19,8 @@ import nibabel as nib
 import numpy as np
 import scipy.ndimage as ndi
 
+from .io import load_spatial_image
+
 logger = logging.getLogger(__name__)
 
 #: The label convention used throughout the package: 0 background, 1 organ,
@@ -190,7 +192,7 @@ def segment_organ_components(
                     "it may be left over from a different image.",
                     os.path.basename(path), segmentation_dir,
                 )
-            organ_image = nib.load(path)
+            organ_image = load_spatial_image(path)
             masks[organ] = nib.Nifti1Image(
                 np.asanyarray(organ_image.dataobj), organ_image.affine, organ_image.header
             )
@@ -265,7 +267,7 @@ def _clean_slice(
         plane = ndi.binary_fill_holes(plane)
     if morphological_closing:
         plane = ndi.binary_closing(
-            plane, structure=np.ones((structure_size, structure_size))
+            plane, structure=np.ones((structure_size, structure_size), dtype=bool)
         )
     return plane
 

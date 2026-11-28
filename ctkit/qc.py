@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from dataclasses import replace as dataclass_replace
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import nibabel as nib
 import numpy as np
@@ -126,7 +126,7 @@ class QCCriteria:
 
 
 #: The presets, by the name you can pass instead of a `QCCriteria`.
-PRESETS = {
+PRESETS: dict[str, Callable[[], QCCriteria]] = {
     "default": QCCriteria,
     "radiomics": QCCriteria.for_radiomics,
     "permissive": QCCriteria.permissive,

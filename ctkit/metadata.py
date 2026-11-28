@@ -44,7 +44,7 @@ PHASE_PATTERNS = {
 }
 
 #: Per-collection tweaks, for vocabulary that only makes sense in one disease.
-PROJECT_OVERRIDES = {
+PROJECT_OVERRIDES: dict[str, dict[str, Any]] = {
     "BRCA": {
         "extra_patterns": {"chest": r"\b(breast|mammo|mammary|axilla)\b"},
         "rename": {"chest": "Chest/Breast"},

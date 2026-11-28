@@ -1,5 +1,7 @@
 # verify links by visiting TCIA - manifest URL is what I get by clicking big blue "download" button for imaging data, and metadata url is what I get by clicking small "view" link under Metadata column
-tcia_dataset_to_info = {
+from typing import Any
+
+tcia_dataset_to_info: dict[str, dict[str, Any]] = {
     "tcga-kirc": {
         "project": "tcga",
         "cancer_organ": "kidney",

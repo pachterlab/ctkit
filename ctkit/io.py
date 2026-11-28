@@ -16,6 +16,7 @@ import zipfile
 from typing import Any, Optional, Sequence, Union
 
 import nibabel as nib
+from nibabel.spatialimages import SpatialImage
 import numpy as np
 import SimpleITK as sitk
 
@@ -30,6 +31,14 @@ ImageLike = Union[str, "os.PathLike[str]", nib.Nifti1Image, sitk.Image, np.ndarr
 # ----------------------------------------------------------------------
 # loading
 # ----------------------------------------------------------------------
+def load_spatial_image(path: str) -> SpatialImage:
+    """``nib.load`` for formats that hold a voxel grid (not surfaces or CIFTI)."""
+    image = nib.load(path)
+    if not isinstance(image, SpatialImage):
+        raise TypeError(f"{path} is not a volumetric image ({type(image).__name__})")
+    return image
+
+
 def load_image(
     source: ImageLike,
     affine: Optional[np.ndarray] = None,
@@ -75,7 +84,7 @@ def _load_path(
 
     lower = path.lower()
     if lower.endswith(NIFTI_SUFFIXES):
-        image = nib.load(path)
+        image = load_spatial_image(path)
         if not isinstance(image, nib.Nifti1Image):  # .mgz and friends
             image = nib.Nifti1Image(
                 np.asanyarray(image.dataobj), image.affine, None
@@ -96,7 +105,7 @@ def _load_path(
         return dicom_to_nifti(os.path.dirname(path) or ".")
 
     # Last resort: let nibabel try (handles .mgz, .hdr/.img, .mnc, ...).
-    image = nib.load(path)
+    image = load_spatial_image(path)
     return nib.Nifti1Image(np.asanyarray(image.dataobj), image.affine, None)
 
 
@@ -196,13 +205,13 @@ def _dicom_to_nifti_dcm2niix(dicom_dir: str) -> nib.Nifti1Image:
             # A split series (multi-echo, mixed orientations). Keep the volume
             # with the most slices, matching the notebook's fallback rule.
             def slice_count(candidate: str) -> int:
-                shape = nib.load(candidate).shape
+                shape = load_spatial_image(candidate).shape
                 return shape[2] if len(shape) > 2 else 0
 
             produced.sort(key=slice_count)
             logger.debug("dcm2niix split %s into %d volumes; keeping the thickest",
                          dicom_dir, len(produced))
-        image = nib.load(produced[-1])
+        image = load_spatial_image(produced[-1])
         # Force the data into memory before the temp directory disappears.
         return nib.Nifti1Image(np.asanyarray(image.dataobj), image.affine, image.header)
 

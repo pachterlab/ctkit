@@ -120,6 +120,7 @@ class RadiologyImage:
     def load(self) -> "RadiologyImage":
         """Materialize a lazily-constructed image. Idempotent."""
         if not self._loaded:
+            assert self.source is not None, "an unloaded image always has a source"
             self._image = load_image(
                 self.source, affine=self._affine_hint, spacing=self._spacing_hint
             )
@@ -205,9 +206,10 @@ class RadiologyImage:
     @property
     def labels(self) -> list:
         """Sorted non-zero label values present in the mask."""
-        if self.mask is None:
+        mask_data = self.mask_array
+        if mask_data is None:
             return []
-        values = np.unique(self.mask_array)
+        values = np.unique(mask_data)
         return [int(value) for value in values if value != 0]
 
     # ------------------------------------------------------------------
@@ -303,8 +305,8 @@ class RadiologyImage:
 
         current = self.spacing
         target = [
-            float(current[axis]) if spacing[axis] is None else float(spacing[axis])
-            for axis in range(self.ndim)
+            float(old) if new is None else float(new)
+            for old, new in zip(current, spacing, strict=True)
         ]
         if np.allclose(target, current, atol=1e-6):
             return self._record("resample", spacing=tuple(target), changed=False)
@@ -445,6 +447,7 @@ class RadiologyImage:
                     "use mode='index' to pick a slice number directly."
                 )
             mask_data = self.mask_array
+            assert mask_data is not None
             label = self._resolve_mask_label(label)
             if label is None:  # an empty mask: nothing to measure
                 chosen, count = 0, 0
@@ -477,10 +480,10 @@ class RadiologyImage:
         affine = _shift_affine(self.affine, (0, 0, chosen))
         self._image = nib.Nifti1Image(image_slice, affine, self.image.header)
         if self._mask is not None:
-            mask_slice = self.mask_array[selector]
+            mask_slice = np.asanyarray(self._mask.dataobj)[selector]
             if not keepdims:
                 mask_slice = mask_slice[:, :, 0]
-            self._mask = nib.Nifti1Image(mask_slice, affine, self.mask.header)
+            self._mask = nib.Nifti1Image(mask_slice, affine, self._mask.header)
 
         return self._record(
             "select_slice", mode=mode, index=chosen, label=label, n_voxels=count
@@ -536,7 +539,7 @@ class RadiologyImage:
             )
 
         data = self.array
-        mask_data = np.rint(self.mask_array).astype(np.int32)
+        mask_data = np.rint(np.asanyarray(self.mask.dataobj)).astype(np.int32)
         if data.shape != mask_data.shape:
             raise ValueError(
                 f"Image shape {data.shape} does not match mask shape {mask_data.shape}. "
@@ -572,8 +575,8 @@ class RadiologyImage:
                     self.series_id or "image",
                 )
             else:
-                self._image = _crop(self._image, bbox)
-                self._mask = _crop(self._mask, bbox)
+                self._image = _crop(self.image, bbox)
+                self._mask = _crop(self.mask, bbox)
 
         return self._record("apply_mask", labels=labels, crop=crop, padding=padding)
 
@@ -641,7 +644,8 @@ class RadiologyImage:
                     "Get them from Dataset.intensity_statistics()."
                 )
         else:
-            sample = data[self.mask_array > 0] if (within_mask and self.mask is not None) else data
+            mask_data = self.mask_array if within_mask else None
+            sample = data if mask_data is None else data[mask_data > 0]
             mean = float(sample.mean())
             std = float(sample.std())
 
@@ -754,8 +758,9 @@ class RadiologyImage:
                     self.series_id or "image",
                 )
             else:
+                x, y, z = config.target_shape
                 self.standardize_size(
-                    *config.target_shape,
+                    x, y, z,
                     fill_value=config.clip_min if config.clip else None,
                 )
 
@@ -817,7 +822,7 @@ class RadiologyImage:
     def statistics(self) -> dict:
         """Summary statistics, useful for spotting inconsistent preprocessing."""
         data = self.array
-        stats = {
+        stats: dict[str, Any] = {
             "series_id": self.series_id,
             "shape": self.shape,
             "spacing": self.spacing,
@@ -827,8 +832,8 @@ class RadiologyImage:
             "mean": float(data.mean()),
             "std": float(data.std()),
         }
-        if self.mask is not None:
-            mask_data = self.mask_array
+        mask_data = self.mask_array
+        if mask_data is not None:
             stats["mask_labels"] = self.labels
             stats["mask_voxels"] = int(np.count_nonzero(mask_data))
         return stats
@@ -1068,7 +1073,7 @@ def _bounding_box(
     if padding:
         mins = np.maximum(mins - padding, 0)
         maxs = np.minimum(maxs + padding, np.array(data.shape))
-    return tuple((int(low), int(high)) for low, high in zip(mins, maxs))
+    return tuple((int(low), int(high)) for low, high in zip(mins, maxs, strict=True))
 
 
 def _crop(image: nib.Nifti1Image, bbox: Sequence[tuple]) -> nib.Nifti1Image:
@@ -1095,9 +1100,10 @@ def _crop_or_pad(
     """Center-crop and/or center-pad each axis to `dims`."""
     data = np.asanyarray(image.dataobj)
     current = data.shape
+    padded = list(dims)[: data.ndim] + [None] * max(0, data.ndim - len(dims))
     target = tuple(
-        int(dims[axis]) if axis < len(dims) and dims[axis] is not None else current[axis]
-        for axis in range(data.ndim)
+        size if wanted is None else int(wanted)
+        for size, wanted in zip(current, padded, strict=True)
     )
 
     out = np.full(target, fill_value, dtype=data.dtype)

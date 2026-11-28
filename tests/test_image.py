@@ -206,7 +206,7 @@ class TestSegment:
         )
         series_ids = []
         for image in data:
-            image.shape  # touching the data is what runs the deferred step
+            _ = image.shape  # touching the data is what runs the deferred step
             series_ids.append(image.series_id)
         assert sorted(os.listdir(destination)) == sorted(series_ids)
 
@@ -260,7 +260,7 @@ class TestApplyMask:
     def test_padding_widens_the_box(self, image):
         tight = image.copy().apply_mask(padding=0)
         padded = image.copy().apply_mask(padding=5)
-        assert all(wide >= narrow for wide, narrow in zip(padded.shape, tight.shape))
+        assert all(wide >= narrow for wide, narrow in zip(padded.shape, tight.shape, strict=True))
 
     def test_requires_a_mask(self, volume):
         with pytest.raises(ValueError, match="needs a mask"):

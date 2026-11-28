@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 #: PyRadiomics settings used in the protocol. ``resampledPixelSpacing`` is set
 #: per call from the image dimensionality.
-DEFAULT_RADIOMICS_PARAMS = {
+DEFAULT_RADIOMICS_PARAMS: dict[str, Any] = {
     "imageType": {"Original": {}},
     "setting": {
         "binWidth": 25,
@@ -121,7 +121,10 @@ def _merge_labels(radiology_image: "RadiologyImage", labels: Labels):
     else:
         wanted = [int(value) for value in labels]
 
-    mask_data = np.rint(radiology_image.mask_array).astype(np.int32)
+    mask = radiology_image.mask
+    if mask is None:
+        raise ValueError("Radiomic features need a mask; call .segment() first.")
+    mask_data = np.rint(np.asanyarray(mask.dataobj)).astype(np.int32)
     present = set(int(value) for value in np.unique(mask_data)) - {0}
     missing = [value for value in wanted if value not in present]
     if missing and len(missing) == len(wanted):
@@ -140,7 +143,7 @@ def _merge_labels(radiology_image: "RadiologyImage", labels: Labels):
 
     import nibabel as nib
 
-    mask_image = nib.Nifti1Image(merged, radiology_image.mask.affine, radiology_image.mask.header)
+    mask_image = nib.Nifti1Image(merged, mask.affine, mask.header)
     return nifti_to_sitk(mask_image), 1
 
 

@@ -182,7 +182,7 @@ def accuracy(model, X, y):
 class Runner:
     """Fits the probe under one preprocessing configuration and scores it.
 
-    Splits are cached by config, so the ablations below re-use the processed
+    Splits are cached by config, so the ablations below reuse the processed
     volumes of any configuration that resolves to the same protocol.
     """
 

@@ -21,7 +21,7 @@ import glob
 import logging
 import os
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 import numpy as np
 
@@ -45,6 +45,9 @@ from .validation import (
     Spacing,
     validate_class,
 )
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -109,10 +112,11 @@ class Dataset:
                 for item in images
             ]
 
-        self.name = name
+        self.name: Optional[str] = name
         self.lazy = lazy
         self.images: list = [self._coerce(item, lazy) for item in images]
-        self.qc_report = None
+        #: Pass/fail table from the most recent :meth:`filter` call.
+        self.qc_report: Optional[pd.DataFrame] = None
         #: Images dropped by the most recent :meth:`filter` call.
         self.rejected: list = []
 
@@ -411,7 +415,7 @@ class Dataset:
         `output_dir` keeps the TotalSegmentator files, one subdirectory per
         series, so that the series do not overwrite each other.
         """
-        options = dict(
+        options: dict[str, Any] = dict(
             organs=organs,
             task=task,
             tumor_mask=tumor_mask,
@@ -644,9 +648,9 @@ class Dataset:
             shapes = self._processed_view(probe, progress=progress).shape_percentile(
                 config.shape_percentile, progress=progress
             )
-            shapes = (list(shapes) + [None, None, None])[:3]
-            resolved = resolved.replace(target_shape=tuple(shapes))
-            logger.info("Resolved target_shape=%s", tuple(shapes))
+            target_shape = tuple((list(shapes) + [None, None, None])[:3])
+            resolved = resolved.replace(target_shape=target_shape)
+            logger.info("Resolved target_shape=%s", target_shape)
 
         if (config.normalize and config.normalization_method == "dataset"
                 and config.dataset_mean is None):
@@ -856,7 +860,7 @@ class Dataset:
     def _process_sequential(
         self, config, out_dir, progress, layout, skip_existing, on_error
     ) -> list:
-        results = []
+        results: list[Optional[RadiologyImage]] = []
         for image in _progress(self.images, "Processing", progress):
             try:
                 results.append(
@@ -1269,6 +1273,7 @@ def discard(
                 else:
                     os.remove(path)
             else:
+                assert destination  # delete is False, so a destination was given
                 target = os.path.join(destination, os.path.basename(path))
                 if os.path.exists(target):
                     logger.warning("%s already exists; leaving %s in place.", target, path)
@@ -1413,7 +1418,7 @@ def _scan_with_patterns(
             elif mask_pattern and fnmatch.fnmatch(name, mask_pattern):
                 mask_matches.append(path)
 
-    by_directory = {}
+    by_directory: dict[str, list[str]] = {}
     for path in mask_matches:
         by_directory.setdefault(os.path.dirname(path), []).append(path)
 

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://github.com/pachterlab/ctkit/blob/main/figures/logo.png?raw=true" alt="ctkit logo" width="320">
+</p>
+
 # ctkit
 
 CT image processing for AI and radiomics. Makes CT processing simple and reproducible.

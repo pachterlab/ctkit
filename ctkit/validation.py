@@ -38,6 +38,7 @@ from typing import (
     Sequence,
     TypeVar,
     Union,
+    cast,
     get_args,
 )
 
@@ -95,7 +96,7 @@ def validated(func: _Callable) -> _Callable:
             validator = validate_call(config=_CONFIG)(func)
         return validator(*args, **kwargs)
 
-    return call
+    return cast(_Callable, call)
 
 
 def validate_class(cls: _Class) -> _Class:

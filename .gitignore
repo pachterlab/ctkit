@@ -160,3 +160,5 @@ output/
 outputs
 outputs/
 tmp.*
+docs/api/generated/
+docs/notebooks/
