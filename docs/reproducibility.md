@@ -13,6 +13,25 @@ ctkit.Dataset("data/raw").process(
 a path to a saved one, or the name of a collection whose curated protocol to
 use.
 
+## The processing report
+
+Beside `processing_config.yaml`, every run with an `out_dir` writes
+`processing_report.md`, a readable account of the run, and
+`processing_report.json`, the same facts for code. The report covers:
+
+- what discovery found: series, masks, how each mask was recognized (by
+  filename, by DICOM Modality, or by its voxels), masks no image claimed, and
+  files that were ignored;
+- what quality control excluded, grouped by reason, with every excluded series
+  listed (call `filter()` before `process()` to include this);
+- which series failed during processing, and the error for each;
+- the protocol, in words and as YAML;
+- the array shapes, voxel spacings and merged mask labels that came out.
+
+Series that fail during processing are also listed on the returned dataset's
+`run_log["failures"]`. Pass `report=False` (or `--no-report` on the command
+line) to skip writing the report.
+
 ## Writing a protocol
 
 ```python

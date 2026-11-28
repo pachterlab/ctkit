@@ -51,10 +51,30 @@ data.filter(min_slices=25).process("tcga-kirc", out_dir="data/processed")
 | `process` | Run the whole pipeline, with a saved configuration | Reproducibility and collaboration |
 | `radiomics` | Extract radiomics features | For radiomic analysis. Does not require many steps above. |
 
+## Images and masks
+
+`Dataset("data/raw")` finds the images and their masks by itself:
+
+- **Filenames.** `segmentation.nii.gz`, `mask.nii.gz`, and anything named
+  `*_mask`, `*_seg` or `*_label` is a mask.
+- **DICOM.** A series whose Modality is SEG or RTSTRUCT is a mask, never an
+  image. It is paired with the series it references and rasterized onto that
+  image's voxel grid.
+- **Voxels.** A file whose voxels look like a segmentation (a few non-negative
+  integers) triggers a warning when it is loaded as an image, and `filter()`
+  fails it. With `mask_detection="auto"`, discovery reads files whose names
+  don't say what they are and treats the mask-like ones as masks.
+
+A case can have several mask files, for example `kidney_mask.nii.gz` and
+`tumor_mask.nii.gz`. They are merged into one label map, and
+`metadata["mask_labels"]` records which label came from which file.
+
 ## Reproducibility
 
 Every run that writes a cohort to disk writes `processing_config.yaml` next to
-it. To reproduce a dataset, or to hand one to a collaborator:
+it, along with a readable `processing_report.md` that covers what was found,
+what quality control excluded and why, which series failed, the protocol, and
+what came out. To reproduce a dataset, or to hand one to a collaborator:
 
 ```python
 ctkit.Dataset("data/raw").process(

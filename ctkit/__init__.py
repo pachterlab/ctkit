@@ -115,6 +115,7 @@ __all__ = [
     "load_image",
     "save_image",
     "dicom_to_nifti",
+    "looks_like_mask",
     # metadata
     "categorize_region",
     "categorize_phase",
@@ -125,6 +126,8 @@ __all__ = [
     "segmentation",
     "tcia",
     "metadata",
+    "masks",
+    "report",
 ]
 
 #: Attributes served on first use, so that importing the package does not pull
@@ -138,8 +141,11 @@ _LAZY = {
     "get_series": ("tcia", "get_series"),
     "extract_features": ("features", "extract_features"),
     "segment_organs": ("segmentation", "segment_organs"),
+    "looks_like_mask": ("masks", "looks_like_mask"),
 }
-_LAZY_MODULES = {"features", "segmentation", "tcia", "io", "qc", "datasets", "metadata"}
+_LAZY_MODULES = {
+    "features", "segmentation", "tcia", "io", "qc", "datasets", "metadata", "masks", "report",
+}
 
 
 def __getattr__(name: str):

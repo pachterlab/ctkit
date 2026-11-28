@@ -20,6 +20,7 @@ import fnmatch
 import glob
 import logging
 import os
+import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
@@ -27,7 +28,7 @@ import numpy as np
 
 from .config import ProcessingConfig
 from .image import Number, RadiologyImage, _copy_nifti
-from .io import NIFTI_SUFFIXES, is_dicom_directory
+from .io import NIFTI_SUFFIXES, _looks_like_dicom, is_dicom_directory
 from .qc import QCCriteria, QCResult, resolve_criteria
 from .validation import (
     CacheMode,
@@ -35,6 +36,7 @@ from .validation import (
     Interpolator,
     Labels,
     Layout,
+    MaskDetection,
     NormalizationMethod,
     OutputFormat,
     OnError,
@@ -62,6 +64,9 @@ DEFAULT_MASK_NAMES = (
     "label.nii.gz", "labels.nii.gz", "seg.nii.gz",
 )
 MASK_SUFFIXES = ("_mask", "_seg", "_segmentation", "_label", "_labels")
+_MASK_STEMS = frozenset(
+    name.split(".")[0] for name in DEFAULT_MASK_NAMES
+)
 
 
 @validate_class
@@ -97,9 +102,11 @@ class Dataset:
         lazy: bool = True,
         **kwargs: Any,
     ) -> None:
+        discovery: dict = {}
         if isinstance(images, (str, os.PathLike)):
             discovered = self._from_source(str(images), name=name, **kwargs)
             images, name = discovered.images, name or discovered.name
+            discovery = discovered.discovery
         elif isinstance(images, Dataset):
             images = list(images.images)
         elif not isinstance(images, (list, tuple, set, Iterator)):
@@ -119,14 +126,26 @@ class Dataset:
         self.qc_report: Optional[pd.DataFrame] = None
         #: Images dropped by the most recent :meth:`filter` call.
         self.rejected: list = []
+        #: What directory discovery found besides the images: masks recognized
+        #: by content or by DICOM Modality, masks no image claimed, files
+        #: ignored. Carried into the processing report.
+        self.discovery: dict = discovery
+        #: Per-run record of the last :meth:`process` call (failures, timing).
+        self.run_log: dict = {}
 
     @classmethod
     def _from_source(cls, source: str, name: Optional[str] = None, **kwargs: Any) -> "Dataset":
         """Discover a cohort from a path: a directory, a table, a glob, a file."""
+        mask_detection = kwargs.pop("mask_detection", "warn")
+        if mask_detection == "off":
+            kwargs.setdefault("warn_if_mask", False)
         if os.path.isdir(source):
             if is_dicom_directory(source):  # one DICOM series, not a cohort
                 return cls([RadiologyImage(source, **kwargs)], name=name)
-            return cls.from_directory(source, name=name, **kwargs)
+            kwargs.pop("warn_if_mask", None)
+            return cls.from_directory(
+                source, name=name, mask_detection=mask_detection, **kwargs
+            )
         if source.lower().endswith((".csv", ".tsv")):
             return cls.from_metadata(source, name=name)
         if any(character in source for character in "*?["):
@@ -162,32 +181,72 @@ class Dataset:
         mask_pattern: Optional[str] = None,
         recursive: bool = True,
         name: Optional[str] = None,
+        mask_detection: MaskDetection = "warn",
         **kwargs: Any,
     ) -> "Dataset":
-        """Discover images under `root`.
+        """Discover images, and the masks that go with them, under `root`.
 
         Three layouts are recognized automatically:
 
         * one directory per case holding ``imaging.nii.gz`` and (optionally)
-          ``segmentation.nii.gz`` — the layout this package writes;
-        * a flat directory of NIfTI files, where a file whose name ends in
-          ``_mask``/``_seg``/``_label`` is paired with its image;
-        * one directory per case holding DICOM slices.
+          one or more masks — ``segmentation.nii.gz`` (the layout this package
+          writes), ``mask.nii.gz``, or any file named ``*_mask``/``*_seg``/
+          ``*_label``;
+        * a flat directory of NIfTI files, where ``x_mask.nii.gz`` (or
+          ``x_seg_tumor.nii.gz``, ...) is paired with ``x.nii.gz``;
+        * DICOM series, one directory per case or per series. A series whose
+          Modality is SEG or RTSTRUCT is a mask, never an image: it is paired
+          with the series it references (by SeriesInstanceUID), or else with
+          the image series in the same case directory.
+
+        A case with several mask files gets all of them; they are merged into
+        one label map when the image loads (see
+        :func:`ctkit.masks.merge_masks`).
+
+        `mask_detection` decides what happens to files whose name does not say
+        whether they are a mask:
+
+        * ``"warn"`` (the default): they are treated as images, and any image
+          whose voxels look like a segmentation (a few non-negative integers)
+          is reported with a warning when it loads — and failed by
+          :meth:`filter`;
+        * ``"auto"``: they are read during discovery, and the ones that look
+          like a segmentation become masks of the image they sit with (same
+          case directory, or the image whose name they start with);
+        * ``"off"``: no voxel check at all.
+
+        What discovery found besides the images — masks recognized by content
+        or by DICOM Modality, masks no image claimed, files ignored — is kept
+        on :attr:`discovery` and written into the processing report.
 
         `image_pattern` and `mask_pattern` are glob patterns (e.g.
-        ``"*_CT.nii.gz"``) that override the automatic rules.
+        ``"*_CT.nii.gz"``) that override the automatic rules. Every mask the
+        pattern matches beside an image is used.
         """
         if not os.path.isdir(root):
             raise NotADirectoryError(f"Not a directory: {root}")
 
+        notes: dict = {
+            "root": os.path.abspath(root),
+            "mask_detection": mask_detection,
+            "layout": None,
+            "masks_by_content": [],
+            "dicom_masks": [],
+            "unpaired_masks": [],
+            "ignored_files": [],
+        }
         if image_pattern or mask_pattern:
-            pairs = _scan_with_patterns(root, image_pattern, mask_pattern, recursive)
+            notes["layout"] = "patterns"
+            pairs = _scan_with_patterns(root, image_pattern, mask_pattern, recursive, notes)
         else:
-            pairs = _scan_case_directories(root)
+            notes["layout"] = "case directories"
+            pairs = _scan_case_directories(root, mask_detection, notes)
             if not pairs:
-                pairs = _scan_flat_files(root)
+                notes["layout"] = "flat files"
+                pairs = _scan_flat_files(root, mask_detection, notes)
             if not pairs:
-                pairs = _scan_dicom_directories(root)
+                notes["layout"] = "DICOM series"
+                pairs = _scan_dicom_directories(root, notes)
 
         if not pairs:
             raise FileNotFoundError(
@@ -197,11 +256,21 @@ class Dataset:
                 "override."
             )
 
+        _log_discovery(notes)
+        if mask_detection == "off":
+            kwargs.setdefault("warn_if_mask", False)
         images = [
             RadiologyImage(image, mask=mask, series_id=series_id, lazy=True, **kwargs)
             for series_id, image, mask in pairs
         ]
-        return cls(images, name=name or os.path.basename(os.path.abspath(root)))
+        notes["series"] = len(pairs)
+        notes["series_with_mask"] = sum(1 for _, _, mask in pairs if mask is not None)
+        notes["series_with_several_masks"] = [
+            series_id for series_id, _, mask in pairs if isinstance(mask, list)
+        ]
+        dataset = cls(images, name=name or os.path.basename(os.path.abspath(root)))
+        dataset.discovery = notes
+        return dataset
 
     @classmethod
     def from_paths(
@@ -246,6 +315,7 @@ class Dataset:
     ) -> "Dataset":
         """Build from a metadata table (a DataFrame or a path to a CSV).
 
+        Several masks for one image go in the mask column separated by ``;``.
         Every column becomes part of each image's :attr:`RadiologyImage.metadata`,
         so acquisition parameters travel with the scan through the pipeline.
         """
@@ -271,7 +341,10 @@ class Dataset:
             image_path = resolve(row[image_column])
             if image_path is None:
                 continue
-            mask_path = resolve(row[mask_column]) if mask_column in frame.columns else None
+            mask_path: Any = resolve(row[mask_column]) if mask_column in frame.columns else None
+            if isinstance(mask_path, str) and ";" in mask_path:
+                # Several masks for one image, separated as manifest.csv writes them.
+                mask_path = [resolve(part.strip()) for part in str(row[mask_column]).split(";") if part.strip()]
             images.append(
                 RadiologyImage(
                     image_path,
@@ -294,7 +367,9 @@ class Dataset:
 
     def __getitem__(self, index):
         if isinstance(index, slice):
-            return Dataset(self.images[index], name=self.name, lazy=self.lazy)
+            sliced = Dataset(self.images[index], name=self.name, lazy=self.lazy)
+            sliced.discovery = self.discovery
+            return sliced
         return self.images[index]
 
     def __repr__(self) -> str:
@@ -360,6 +435,7 @@ class Dataset:
 
         report = _to_frame(records)
         filtered = Dataset(kept, name=self.name, lazy=self.lazy)
+        filtered.discovery = self.discovery
         filtered.rejected = rejected
         self.rejected = rejected
         if keep_report:
@@ -707,6 +783,7 @@ class Dataset:
         on_error: OnError = "warn",
         cache: CacheMode = "auto",
         cache_dir: Optional[PathArg] = None,
+        report: bool = True,
         **overrides: Any,
     ) -> "Dataset":
         """Run the protocol over the cohort.
@@ -743,15 +820,42 @@ class Dataset:
             before this returns either way.
         cache_dir:
             Where to stage. Defaults to the system temporary directory.
+        report:
+            When `out_dir` is given, also write ``processing_report.md`` (for
+            people) and ``processing_report.json`` (for code) next to the
+            outputs: what was found, what quality control excluded and why,
+            which series failed and with what error, the protocol, and the
+            shapes and spacings that came out. See :mod:`ctkit.report`.
 
         Returns
         -------
         Dataset
             The processed cohort. Backed by the written files when `out_dir`
-            was given.
+            was given. Its :attr:`run_log` lists the series that failed.
         """
         config = ProcessingConfig.resolve(config, **overrides)
         config.validate()
+        started = time.time()
+        processed = self._process(
+            config, out_dir, workers, progress, layout, skip_existing,
+            on_error, cache, cache_dir,
+        )
+        finished = time.time()
+        processed.run_log.update(
+            started=started, finished=finished, workers=workers, layout=layout,
+            skip_existing=skip_existing, out_dir=None if out_dir is None else str(out_dir),
+        )
+        if out_dir and report:
+            from .report import write_processing_report
+
+            write_processing_report(self, processed, str(out_dir))
+        return processed
+
+    def _process(
+        self, config, out_dir, workers, progress, layout, skip_existing,
+        on_error, cache, cache_dir,
+    ) -> "Dataset":
+        """:meth:`process` without the report; called again for each staged half."""
 
         if config.needs_dataset_pass:
             logger.info(
@@ -775,9 +879,11 @@ class Dataset:
             os.makedirs(out_dir, exist_ok=True)
             config.to_yaml(os.path.join(out_dir, "processing_config.yaml"))
 
+        failures: list = []
         if workers > 1 and out_dir:
             results = self._process_parallel(
-                config, out_dir, workers, progress, layout, skip_existing, on_error
+                config, out_dir, workers, progress, layout, skip_existing, on_error,
+                failures,
             )
         else:
             if workers > 1:
@@ -786,7 +892,7 @@ class Dataset:
                     "processing sequentially instead."
                 )
             results = self._process_sequential(
-                config, out_dir, progress, layout, skip_existing, on_error
+                config, out_dir, progress, layout, skip_existing, on_error, failures
             )
 
         processed = Dataset(
@@ -794,6 +900,20 @@ class Dataset:
             name=self.name,
             lazy=bool(out_dir),
         )
+        processed.discovery = self.discovery
+        processed.qc_report = self.qc_report
+        processed.run_log = {
+            "config": config,
+            "attempted": len(self.images),
+            "failures": failures,
+            "skipped_existing": sum(
+                1 for item in results
+                if item is not None and item.metadata.get("_skipped_existing")
+            ),
+        }
+        for item in results:
+            if item is not None:
+                item.metadata.pop("_skipped_existing", None)
         if out_dir:
             self._write_manifest(processed, out_dir)
         return processed
@@ -822,14 +942,8 @@ class Dataset:
             ", ".join(head.steps) or "none",
         )
         try:
-            staged = self.process(
-                head,
-                out_dir=staging,
-                workers=workers,
-                progress=progress,
-                layout="case_dirs",
-                on_error=on_error,
-                cache="none",
+            staged = self._process(
+                head, staging, workers, progress, "case_dirs", False, on_error, "none", None,
             )
             # Measure on the staged images. `tail` has the per-image steps
             # switched off, so the probe passes over the staged data are
@@ -840,15 +954,17 @@ class Dataset:
                 dataset_mean=resolved_tail.dataset_mean,
                 dataset_std=resolved_tail.dataset_std,
             )
-            processed = staged.process(
-                resolved_tail,
-                out_dir=out_dir,
-                workers=workers,
-                progress=progress,
-                layout=layout,
-                skip_existing=skip_existing,
-                on_error=on_error,
-                cache="none",
+            processed = staged._process(
+                resolved_tail, out_dir, workers, progress, layout, skip_existing,
+                on_error, "none", None,
+            )
+            # Report the protocol as a whole and every failure, from both halves.
+            processed.discovery = self.discovery
+            processed.qc_report = self.qc_report
+            processed.run_log.update(
+                config=resolved,
+                attempted=len(self.images),
+                failures=staged.run_log["failures"] + processed.run_log["failures"],
             )
             if out_dir:
                 # Record the protocol as a whole, not just the half applied last.
@@ -858,7 +974,8 @@ class Dataset:
             shutil.rmtree(staging, ignore_errors=True)
 
     def _process_sequential(
-        self, config, out_dir, progress, layout, skip_existing, on_error
+        self, config, out_dir, progress, layout, skip_existing, on_error,
+        failures: Optional[list] = None,
     ) -> list:
         results: list[Optional[RadiologyImage]] = []
         for image in _progress(self.images, "Processing", progress):
@@ -870,6 +987,8 @@ class Dataset:
                 if on_error == "raise":
                     raise
                 logger.error("Failed to process %s: %s", image.series_id, error)
+                if failures is not None:
+                    failures.append(_failure(image.series_id, image.source, error))
                 results.append(None)
             finally:
                 if self.lazy and image.source is not None and out_dir:
@@ -877,7 +996,8 @@ class Dataset:
         return results
 
     def _process_parallel(
-        self, config, out_dir, workers, progress, layout, skip_existing, on_error
+        self, config, out_dir, workers, progress, layout, skip_existing, on_error,
+        failures: Optional[list] = None,
     ) -> list:
         # Workers are handed a path and rebuild the image from it, so anything
         # that is not fully described by its path has to stay in this process.
@@ -893,13 +1013,14 @@ class Dataset:
                 len(unpicklable),
             )
             return self._process_sequential(
-                config, out_dir, progress, layout, skip_existing, on_error
+                config, out_dir, progress, layout, skip_existing, on_error, failures
             )
 
         payloads = [
             {
                 "source": str(image.source),
-                "mask_source": None if image.mask_source is None else str(image.mask_source),
+                "mask_source": image.mask_source,
+                "warn_if_mask": image._warn_if_mask,
                 "series_id": image.series_id,
                 "metadata": image.metadata,
                 "masked_roi": image._masked_roi,
@@ -929,6 +1050,10 @@ class Dataset:
                     logger.error(
                         "Failed to process %s: %s", payloads[index]["series_id"], error
                     )
+                    if failures is not None:
+                        failures.append(_failure(
+                            payloads[index]["series_id"], payloads[index]["source"], error
+                        ))
                     continue
                 results[index] = RadiologyImage(
                     outcome["image_path"],
@@ -944,7 +1069,10 @@ class Dataset:
         for image in processed:
             record = {"series_id": image.series_id, "image": image.source}
             if image.mask_source:
-                record["mask"] = image.mask_source
+                record["mask"] = (
+                    ";".join(image.mask_source) if isinstance(image.mask_source, list)
+                    else image.mask_source
+                )
             record.update(
                 {key: value for key, value in image.metadata.items()
                  if not isinstance(value, (list, dict, np.ndarray))}
@@ -1023,6 +1151,7 @@ class Dataset:
         ]
         applied = Dataset(images, name=self.name, lazy=self.lazy)
         applied.qc_report = self.qc_report
+        applied.discovery = self.discovery
         return applied
 
     def map(
@@ -1076,6 +1205,8 @@ class _ProcessedView(Dataset):
         self.lazy = True
         self.qc_report = None
         self.rejected = []
+        self.discovery = source.discovery
+        self.run_log = {}
         self.images = [_ProcessedProxy(image, config) for image in source.images]
 
 
@@ -1092,11 +1223,15 @@ class _DeferredProxy(RadiologyImage):
         self._apply = apply
         super().__init__(
             source_image.source if source_image.source is not None else np.zeros((1, 1, 1)),
-            mask=source_image.mask_source,
+            mask=(
+                source_image.mask_source if source_image.mask_source is not None
+                else source_image._mask_input
+            ),
             series_id=source_image.series_id,
             metadata=dict(source_image.metadata),
             masked_roi=source_image._masked_roi,
             lazy=True,
+            warn_if_mask=source_image._warn_if_mask,
         )
         # An in-memory source has no path to lazily read back from, so mark it
         # unloaded here and copy the pixels in load().
@@ -1170,7 +1305,7 @@ def _process_one_image(
             path,
             mask=mask_path if os.path.exists(mask_path) else None,
             series_id=image.series_id,
-            metadata=image.metadata,
+            metadata={**image.metadata, "_skipped_existing": True},
             lazy=True,
         )
 
@@ -1201,6 +1336,7 @@ def _process_payload(payload: dict) -> dict:
         metadata=payload["metadata"],
         masked_roi=payload["masked_roi"],
         lazy=True,
+        warn_if_mask=payload.get("warn_if_mask", True),
     )
     processed = _process_one_image(
         image, config, payload["out_dir"], payload["layout"], payload["skip_existing"]
@@ -1239,7 +1375,8 @@ def files_of(image: RadiologyImage) -> list:
 
     paths = [source]
     if image.mask_source is not None:
-        paths.append(os.path.abspath(str(image.mask_source)))
+        masks = image.mask_source if isinstance(image.mask_source, list) else [image.mask_source]
+        paths.extend(os.path.abspath(str(mask)) for mask in masks)
     return paths
 
 
@@ -1324,80 +1461,185 @@ def _mask_output_path(image_path: str, layout: str = "flat") -> str:
     return image_path + "_mask"
 
 
-def _scan_case_directories(root: str) -> list:
-    """``root/<series_id>/imaging.nii.gz`` (+ optional mask)."""
+def _is_mask_name(name: str) -> bool:
+    """Whether a filename says it holds a mask: ``segmentation``, ``x_seg``, ``x_mask_tumor``."""
+    from .io import _strip_image_suffix
+
+    stem = _strip_image_suffix(os.path.basename(name)).lower()
+    if stem in _MASK_STEMS:
+        return True
+    return any(stem.endswith(suffix) or suffix + "_" in stem for suffix in MASK_SUFFIXES)
+
+
+def _is_nifti(name: str) -> bool:
+    return name.lower().endswith(NIFTI_SUFFIXES)
+
+
+def _content_is_mask(path: str) -> bool:
+    """Read `path` and decide from its voxels whether it is a mask."""
+    from .io import load_spatial_image
+    from .masks import looks_like_mask
+
+    try:
+        return looks_like_mask(load_spatial_image(path))
+    except Exception as error:  # noqa: BLE001 - an unreadable file is left as it was
+        logger.debug("Could not read %s to check whether it is a mask: %s", path, error)
+        return False
+
+
+def _as_mask_entry(paths: list) -> Any:
+    """None, one path, or a list of paths, as :class:`RadiologyImage` takes them."""
+    if not paths:
+        return None
+    return paths[0] if len(paths) == 1 else list(paths)
+
+
+def _scan_case_directories(root: str, mode: str = "warn", notes: Optional[dict] = None) -> list:
+    """``root/<series_id>/imaging.nii.gz`` plus any masks beside it."""
+    from .masks import _could_be_dicom, dicom_mask_kind
+
+    notes = notes if notes is not None else _empty_notes()
     pairs = []
     for entry in sorted(os.listdir(root)):
         case_dir = os.path.join(root, entry)
         if not os.path.isdir(case_dir):
             continue
-        names = set(os.listdir(case_dir))
+        names = sorted(os.listdir(case_dir))
         image_name = next((name for name in DEFAULT_IMAGE_NAMES if name in names), None)
         if image_name is None:
             continue
-        mask_name = next((name for name in DEFAULT_MASK_NAMES if name in names), None)
-        if mask_name is None:
-            # Fall back to any file whose stem marks it as a mask, e.g.
-            # "imaging_mask.nii.gz" from the flat output layout.
-            from .io import _strip_image_suffix
 
-            mask_name = next(
-                (
-                    name for name in sorted(names)
-                    if name.lower().endswith(NIFTI_SUFFIXES)
-                    and _strip_image_suffix(name).lower().endswith(MASK_SUFFIXES)
-                ),
-                None,
-            )
-        pairs.append((
-            entry,
-            os.path.join(case_dir, image_name),
-            os.path.join(case_dir, mask_name) if mask_name else None,
-        ))
+        masks: list = []
+        for name in names:
+            path = os.path.join(case_dir, name)
+            if name == image_name or not os.path.isfile(path):
+                continue
+            if _is_nifti(name):
+                if _is_mask_name(name):
+                    masks.append(path)
+                elif mode == "auto" and _content_is_mask(path):
+                    masks.append(path)
+                    notes["masks_by_content"].append(path)
+                else:
+                    notes["ignored_files"].append(path)
+            elif _could_be_dicom(path) and dicom_mask_kind(path):
+                masks.append(path)
+                notes["dicom_masks"].append(path)
+        pairs.append((entry, os.path.join(case_dir, image_name), _as_mask_entry(masks)))
     return pairs
 
 
-def _scan_flat_files(root: str) -> list:
-    """A directory of NIfTI files, pairing ``x.nii.gz`` with ``x_mask.nii.gz``."""
+def _scan_flat_files(root: str, mode: str = "warn", notes: Optional[dict] = None) -> list:
+    """A directory of NIfTI files, pairing ``x.nii.gz`` with ``x_mask.nii.gz`` and friends."""
     from .io import _strip_image_suffix
 
+    notes = notes if notes is not None else _empty_notes()
     files = sorted(
         name for name in os.listdir(root)
-        if name.lower().endswith(NIFTI_SUFFIXES) and os.path.isfile(os.path.join(root, name))
+        if _is_nifti(name) and os.path.isfile(os.path.join(root, name))
     )
     stems = {_strip_image_suffix(name): name for name in files}
 
-    pairs = []
-    for stem, name in stems.items():
-        if any(stem.lower().endswith(suffix) for suffix in MASK_SUFFIXES):
-            continue
-        mask_name = next(
-            (stems[stem + suffix] for suffix in MASK_SUFFIXES if stem + suffix in stems),
-            None,
-        )
-        pairs.append((
-            stem,
-            os.path.join(root, name),
-            os.path.join(root, mask_name) if mask_name else None,
-        ))
-    return pairs
+    mask_stems = [stem for stem, name in stems.items() if _is_mask_name(name)]
+    image_stems = [stem for stem in stems if stem not in mask_stems]
+    if mode == "auto":
+        by_content = [
+            stem for stem in image_stems if _content_is_mask(os.path.join(root, stems[stem]))
+        ]
+        image_stems = [stem for stem in image_stems if stem not in by_content]
+        mask_stems += by_content
+        notes["masks_by_content"] += [os.path.join(root, stems[stem]) for stem in by_content]
+
+    masks_of: dict = {stem: [] for stem in image_stems}
+    for mask_stem in sorted(mask_stems):
+        owner = _owner_by_prefix(mask_stem, image_stems)
+        path = os.path.join(root, stems[mask_stem])
+        if owner is None:
+            notes["unpaired_masks"].append(path)
+        else:
+            masks_of[owner].append(path)
+
+    return [
+        (stem, os.path.join(root, stems[stem]), _as_mask_entry(masks_of[stem]))
+        for stem in image_stems
+    ]
 
 
-def _scan_dicom_directories(root: str) -> list:
-    """``root/<series_id>/*.dcm``."""
-    pairs = []
+def _owner_by_prefix(mask_stem: str, image_stems: Sequence[str]) -> Optional[str]:
+    """The image a mask belongs to: the longest image name it starts with, then ``_``."""
+    candidates = [stem for stem in image_stems if mask_stem.startswith(stem + "_")]
+    return max(candidates, key=len) if candidates else None
+
+
+def _scan_dicom_directories(root: str, notes: Optional[dict] = None) -> list:
+    """DICOM series under ``root/<case>/...``, with SEG/RTSTRUCT series as masks.
+
+    Every directory holding DICOM files is one series, classified by the
+    Modality of its first file. A case directory with one image series uses
+    that series; with several, the case directory itself (the loader then keeps
+    the series with the most slices). A mask goes to the image series it
+    references by SeriesInstanceUID, or else to the image in its own case
+    directory.
+    """
+    from .masks import MASK_MODALITIES, dicom_header, dicom_mask_kind, referenced_series_uid
+
+    notes = notes if notes is not None else _empty_notes()
+    image_series: dict = {}  # case -> [(directory, uid)]
+    mask_series: list = []  # (case, path, referenced uid)
+
     for entry in sorted(os.listdir(root)):
         case_dir = os.path.join(root, entry)
         if not os.path.isdir(case_dir):
             continue
-        has_dicom = any(
-            name.lower().endswith((".dcm", ".ima"))
-            for _, _, names in os.walk(case_dir)
-            for name in names
-        )
-        if has_dicom:
-            pairs.append((entry, case_dir, None))
-    return pairs
+        for directory, subdirectories, names in os.walk(case_dir):
+            subdirectories.sort()
+            files = [
+                os.path.join(directory, name) for name in sorted(names)
+                if name.lower().endswith((".dcm", ".ima"))
+            ]
+            if not files:
+                extensionless = [
+                    os.path.join(directory, name) for name in sorted(names)
+                    if not name.startswith(".")
+                ]
+                if extensionless and _looks_like_dicom(extensionless[0]):
+                    files = extensionless
+            if not files:
+                continue
+            header = dicom_header(files[0], tags=["Modality", "SeriesInstanceUID"])
+            modality = str(getattr(header, "Modality", "") or "").upper()
+            if modality in MASK_MODALITIES:
+                # A folder of masks may hold several SEG/RTSTRUCT instances.
+                for path in files:
+                    if len(files) == 1 or dicom_mask_kind(path):
+                        mask_series.append((entry, path, referenced_series_uid(path)))
+            else:
+                uid = str(getattr(header, "SeriesInstanceUID", "") or "") or None
+                image_series.setdefault(entry, []).append((directory, uid))
+
+    cases: dict = {}
+    by_uid: dict = {}
+    for entry, series in image_series.items():
+        image_path = series[0][0] if len(series) == 1 else os.path.join(root, entry)
+        cases[entry] = (image_path, [])
+        for _, uid in series:
+            if uid:
+                by_uid[uid] = entry
+
+    for entry, path, referenced in mask_series:
+        notes["dicom_masks"].append(path)
+        owner = by_uid.get(referenced) if referenced else None
+        if owner is None and entry in cases:
+            owner = entry
+        if owner is None:
+            notes["unpaired_masks"].append(path)
+        else:
+            cases[owner][1].append(path)
+
+    return [
+        (entry, image_path, _as_mask_entry(masks))
+        for entry, (image_path, masks) in sorted(cases.items())
+    ]
 
 
 def _scan_with_patterns(
@@ -1405,9 +1647,11 @@ def _scan_with_patterns(
     image_pattern: Optional[str],
     mask_pattern: Optional[str],
     recursive: bool,
+    notes: Optional[dict] = None,
 ) -> list:
     from .io import _strip_image_suffix
 
+    notes = notes if notes is not None else _empty_notes()
     matches, mask_matches = [], []
     walker = os.walk(root) if recursive else [(root, [], os.listdir(root))]
     for directory, _, names in walker:
@@ -1418,9 +1662,21 @@ def _scan_with_patterns(
             elif mask_pattern and fnmatch.fnmatch(name, mask_pattern):
                 mask_matches.append(path)
 
-    by_directory: dict[str, list[str]] = {}
-    for path in mask_matches:
-        by_directory.setdefault(os.path.dirname(path), []).append(path)
+    images_by_directory: dict[str, list[str]] = {}
+    for path in matches:
+        images_by_directory.setdefault(os.path.dirname(path), []).append(path)
+
+    masks_of: dict = {path: [] for path in matches}
+    for mask in sorted(mask_matches):
+        siblings = images_by_directory.get(os.path.dirname(mask)) or []
+        stems = {_strip_image_suffix(os.path.basename(path)): path for path in siblings}
+        owner_stem = _owner_by_prefix(_strip_image_suffix(os.path.basename(mask)), list(stems))
+        if owner_stem is not None:
+            masks_of[stems[owner_stem]].append(mask)
+        elif len(siblings) == 1:
+            masks_of[siblings[0]].append(mask)
+        else:
+            notes["unpaired_masks"].append(mask)
 
     pairs = []
     for path in sorted(matches):
@@ -1428,16 +1684,61 @@ def _scan_with_patterns(
         series_id = (
             os.path.basename(directory)
             if os.path.abspath(directory) != os.path.abspath(root)
+            and len(images_by_directory[directory]) == 1
             else _strip_image_suffix(os.path.basename(path))
         )
-        candidates = by_directory.get(directory) or []
-        pairs.append((series_id, path, candidates[0] if candidates else None))
+        pairs.append((series_id, path, _as_mask_entry(masks_of[path])))
     return pairs
+
+
+def _empty_notes() -> dict:
+    return {
+        "masks_by_content": [], "dicom_masks": [], "unpaired_masks": [], "ignored_files": [],
+    }
+
+
+def _log_discovery(notes: dict) -> None:
+    """Say what discovery did with the files that were not plain images."""
+    if notes["masks_by_content"]:
+        logger.info(
+            "Treating %d files as masks because their voxels look like a segmentation: %s",
+            len(notes["masks_by_content"]), _shorten(notes["masks_by_content"]),
+        )
+    if notes["dicom_masks"]:
+        logger.info("Found %d DICOM SEG/RTSTRUCT masks.", len(notes["dicom_masks"]))
+    if notes["unpaired_masks"]:
+        logger.warning(
+            "%d masks could not be matched to an image and are not used: %s",
+            len(notes["unpaired_masks"]), _shorten(notes["unpaired_masks"]),
+        )
+    if notes["ignored_files"]:
+        hint = (
+            "" if notes.get("mask_detection") == "auto"
+            else " Pass mask_detection='auto' to treat the ones that look like masks as masks, "
+                 "or mask_pattern= to name them."
+        )
+        logger.warning(
+            "Ignored %d extra NIfTI files in case directories: %s.%s",
+            len(notes["ignored_files"]), _shorten(notes["ignored_files"]), hint,
+        )
+
+
+def _shorten(paths: list, limit: int = 3) -> str:
+    shown = ", ".join(os.path.basename(path) for path in paths[:limit])
+    return shown + (f" and {len(paths) - limit} more" if len(paths) > limit else "")
 
 
 # ----------------------------------------------------------------------
 # small utilities
 # ----------------------------------------------------------------------
+def _failure(series_id: Optional[str], source: Any, error: BaseException) -> dict:
+    return {
+        "series_id": series_id,
+        "source": None if source is None else str(source),
+        "error": f"{type(error).__name__}: {error}",
+    }
+
+
 def _progress(iterable, description: str, enabled: bool, total: Optional[int] = None):
     if not enabled:
         return iterable

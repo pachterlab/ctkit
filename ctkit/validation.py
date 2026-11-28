@@ -66,6 +66,7 @@ __all__ = [
     "QCPreset",
     "OnError",
     "CacheMode",
+    "MaskDetection",
 ]
 
 #: Images, masks and metadata rows are third-party types (``Nifti1Image``,
@@ -186,3 +187,8 @@ QCPreset = Literal["default", "radiomics", "permissive"]
 OnError = Literal["warn", "raise"]
 #: How protocols needing cohort-level statistics are staged.
 CacheMode = Literal["auto", "disk", "none"]
+#: How directory discovery decides which files are masks. ``"warn"`` goes by
+#: filename and DICOM Modality and warns about images whose voxels look like a
+#: mask; ``"auto"`` also reads unnamed files and treats mask-like ones as masks;
+#: ``"off"`` goes by filename and DICOM Modality alone, without the voxel check.
+MaskDetection = Literal["warn", "auto", "off"]

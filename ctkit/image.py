@@ -62,9 +62,13 @@ class RadiologyImage:
         Path to a NIfTI file, a DICOM directory or zip, a ``.npy`` array, or an
         already-loaded ``Nifti1Image`` / ``SimpleITK.Image`` / ``ndarray``.
     mask:
-        Optional segmentation in any of the same forms. By convention 1 is
-        organ and 2 is tumor, but any labeling works as long as you pass the
-        matching ``labels`` to the steps that use it.
+        Optional segmentation in any of the same forms, a DICOM SEG or RTSTRUCT
+        (rasterized onto this image's grid), or a list of any of these, which
+        are merged into one label map (see :func:`ctkit.masks.merge_masks`;
+        which label came from which file is recorded in
+        ``metadata["mask_labels"]``). By convention 1 is organ and 2 is tumor,
+        but any labeling works as long as you pass the matching ``labels`` to
+        the steps that use it.
     series_id:
         Identifier used in reports and output filenames. Inferred from the path
         when omitted.
@@ -87,9 +91,12 @@ class RadiologyImage:
         spacing: Optional[Sequence[float]] = None,
         affine: Optional[np.ndarray] = None,
         lazy: bool = False,
+        warn_if_mask: bool = True,
     ) -> None:
         self.source = image if isinstance(image, (str, os.PathLike)) else None
-        self.mask_source = mask if isinstance(mask, (str, os.PathLike)) else None
+        self.mask_source = _mask_source(mask)
+        self._mask_input = mask if self.mask_source is None else None
+        self._warn_if_mask = warn_if_mask
         self.series_id = series_id or infer_series_id(image)
         self.metadata: dict = dict(metadata or {})
         self.history: list = []
@@ -103,19 +110,59 @@ class RadiologyImage:
             self._loaded = False
         else:
             self._image = load_image(image, affine=affine, spacing=spacing)
+            self._check_not_mask()
             self._mask = self._load_mask(mask)
             self._loaded = True
 
     # ------------------------------------------------------------------
     # loading
     # ------------------------------------------------------------------
-    def _load_mask(self, mask: Optional[ImageLike]) -> Optional[nib.Nifti1Image]:
+    def _load_mask(self, mask: Any) -> Optional[nib.Nifti1Image]:
+        """Read one mask or several, merging several into one label map."""
+        from . import masks as masks_module
+
         if mask is None:
             return None
-        loaded = load_image(mask, affine=self._affine_hint, spacing=self._spacing_hint)
-        if self._masked_roi:
-            loaded = seg.binarize_masked_image(loaded, label=seg.TUMOR)
-        return loaded
+        items = list(mask) if isinstance(mask, (list, tuple)) else [mask]
+        if not items:
+            return None
+
+        parts = []
+        for item in items:
+            if isinstance(item, np.ndarray):
+                loaded = load_image(item, affine=self._affine_hint, spacing=self._spacing_hint)
+                descriptions: dict = {}
+            else:
+                loaded, descriptions = masks_module.load_mask(item, reference=self._image)
+            if self._masked_roi:
+                loaded = seg.binarize_masked_image(loaded, label=seg.TUMOR)
+            parts.append((_mask_name(item), loaded, descriptions))
+
+        merged, labels = masks_module.merge_masks(parts, reference=self._image)
+        if len(parts) > 1 or any(descriptions for _, _, descriptions in parts):
+            self.metadata["mask_labels"] = labels
+        return merged
+
+    def _check_not_mask(self) -> None:
+        """Warn (once per file) when the image's voxels look like a label map."""
+        from . import masks as masks_module
+
+        if not self._warn_if_mask or self._image is None:
+            return
+        if not masks_module.looks_like_mask(self._image):
+            self.metadata.pop("image_looks_like_mask", None)
+            return
+        self.metadata["image_looks_like_mask"] = True
+        key = str(self.source) if self.source is not None else id(self._image)
+        if key not in _WARNED_MASK_LIKE:
+            _WARNED_MASK_LIKE.add(key)
+            logger.warning(
+                "%s: the image looks like a segmentation mask (%s), not a scan. "
+                "If it is a mask, name it with a _mask/_seg/_label suffix, pass "
+                "mask_pattern=, or build the Dataset with mask_detection='auto'.",
+                self.series_id or self.source or "image",
+                masks_module.mask_summary(self._image),
+            )
 
     def load(self) -> "RadiologyImage":
         """Materialize a lazily-constructed image. Idempotent."""
@@ -124,7 +171,10 @@ class RadiologyImage:
             self._image = load_image(
                 self.source, affine=self._affine_hint, spacing=self._spacing_hint
             )
-            self._mask = self._load_mask(self.mask_source)
+            self._check_not_mask()
+            self._mask = self._load_mask(
+                self.mask_source if self.mask_source is not None else self._mask_input
+            )
             self._loaded = True
         return self
 
@@ -162,9 +212,12 @@ class RadiologyImage:
         return self._mask
 
     @mask.setter
-    def mask(self, value: Optional[ImageLike]) -> None:
+    def mask(self, value: Any) -> None:
         self.load()
-        self._mask = None if value is None else load_image(value)
+        if isinstance(value, nib.Nifti1Image) or value is None:
+            self._mask = value
+        else:
+            self._mask = self._load_mask(value)
 
     @property
     def array(self) -> np.ndarray:
@@ -618,7 +671,16 @@ class RadiologyImage:
 
         self._image = _crop_or_pad(self.image, dims, fill_value)
         if self._mask is not None:
+            before = int(np.count_nonzero(np.asanyarray(self._mask.dataobj)))
             self._mask = _crop_or_pad(self._mask, dims, mask_fill_value)
+            after = int(np.count_nonzero(np.asanyarray(self._mask.dataobj)))
+            if after < before:
+                logger.warning(
+                    "%s: standardize_size to %s cropped away %d of %d mask voxels "
+                    "(%.1f%%). Use a larger target shape to keep the whole ROI.",
+                    self.series_id or "image", tuple(dims), before - after, before,
+                    100.0 * (before - after) / before,
+                )
         return self._record("standardize_size", shape=self.shape)
 
     def normalize(
@@ -975,6 +1037,35 @@ class RadiologyImage:
         if self.history:
             parts.append(f"steps={'>'.join(self.applied_steps)}")
         return f"<RadiologyImage {name} {' '.join(parts)}>"
+
+
+# ----------------------------------------------------------------------
+# mask sources
+# ----------------------------------------------------------------------
+#: Files already warned about as looking like masks, so a cohort that reads an
+#: image several times (cohort statistics, then processing) warns once.
+_WARNED_MASK_LIKE: set = set()
+
+
+def _mask_source(mask: Any) -> Any:
+    """The path (or list of paths) behind `mask`, or ``None`` when in memory."""
+    if isinstance(mask, (str, os.PathLike)):
+        return os.fspath(mask)
+    if isinstance(mask, (list, tuple)) and mask and all(
+        isinstance(item, (str, os.PathLike)) for item in mask
+    ):
+        paths = [os.fspath(item) for item in mask]
+        return paths[0] if len(paths) == 1 else paths
+    return None
+
+
+def _mask_name(item: Any) -> str:
+    """How a mask is named in ``mask_labels``: its filename without extension."""
+    if isinstance(item, (str, os.PathLike)):
+        from .io import _strip_image_suffix
+
+        return _strip_image_suffix(os.path.basename(os.fspath(item).rstrip(os.sep)))
+    return "mask"
 
 
 # ----------------------------------------------------------------------

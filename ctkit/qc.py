@@ -102,6 +102,9 @@ class QCCriteria:
     max_spacing: Optional[float] = 20.0
     max_in_plane_anisotropy: Optional[float] = 4.0
     require_thickest_axis_is_superior_inferior: bool = False
+    #: Fail a "scan" whose voxels look like a segmentation mask (a few
+    #: non-negative integers): a mask file mistaken for an image.
+    reject_mask_like: bool = True
 
     @classmethod
     def for_radiomics(cls, **overrides: Any) -> "QCCriteria":
@@ -120,6 +123,7 @@ class QCCriteria:
             max_spacing=None,
             max_in_plane_anisotropy=None,
             exclude_keywords=(),
+            reject_mask_like=False,
         )
         params.update(overrides)
         return cls(**params)
@@ -345,6 +349,19 @@ def check_volume(
             return result
     else:
         result.stats["is_4d"] = False
+
+    if criteria.reject_mask_like:
+        from .masks import looks_like_mask, mask_summary
+
+        try:
+            mask_like = looks_like_mask(image)
+        except Exception as error:  # noqa: BLE001 - unreadable voxels are a QC failure
+            return result.fail(f"could not read voxels: {error}")
+        result.stats["looks_like_mask"] = mask_like
+        if mask_like:
+            result.fail(
+                f"looks like a segmentation mask, not a scan ({mask_summary(image)})"
+            )
 
     n_slices = int(shape[2]) if len(shape) > 2 else 1
     result.stats["n_slices"] = n_slices

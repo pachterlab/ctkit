@@ -11,7 +11,10 @@ tcia_dataset_to_info: dict[str, dict[str, Any]] = {
         "metadata_url": None,  # None for default
         "totalsegmentator_organs": ["kidney_left", "kidney_right"],
         "clip_min,clip_max": (-200, 300),  # (min, max) to clip pixel values to before resampling and feature extraction - set to (None, None) for no clipping
-        "xdim,ydim,zdim_masked": (185, 185, 75),  # dimensions to standardize to when do_masking is True - set to (None, None, None) to use 95th percentile of extents across all series
+        # dimensions to standardize to when do_masking is True - set to (None, None, None) to use 95th percentile of extents across all series.
+        # Sized to hold BOTH kidneys (the ROI when no tumor mask is supplied) at 0.8 x 0.8 x 3.0 mm with 5-voxel padding:
+        # fits 99.4% of 845 TCGA-KIRC series with plausible z spacing (the old (185, 185, 75) fit a single kidney but only 0.5% of bilateral ROIs).
+        "xdim,ydim,zdim_masked": (368, 192, 80),
         "xdim,ydim,zdim_unmasked": (625, 625, 200)  # dimensions to standardize to when do_masking is False - set to (None, None, None) to use 95th percentile of extents across all series
     },
     "tcga-lihc": {

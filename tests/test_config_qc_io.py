@@ -33,7 +33,7 @@ class TestConfig:
         config = ProcessingConfig.for_dataset("tcga-kirc")
         assert config.organs == ["kidney_left", "kidney_right"]
         assert (config.clip_min, config.clip_max) == (-200, 300)
-        assert config.target_shape == (185, 185, 75)
+        assert config.target_shape == (368, 192, 80)
         assert config.dataset == "tcga-kirc"
 
     def test_for_dataset_accepts_alternative_spellings(self):

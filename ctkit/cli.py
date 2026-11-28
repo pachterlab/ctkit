@@ -138,6 +138,16 @@ def _add_process_command(subparsers) -> None:
         "--image-pattern", help="glob for image files, e.g. '*_CT.nii.gz'"
     )
     parser.add_argument("--mask-pattern", help="glob for mask files")
+    parser.add_argument(
+        "--mask-detection", choices=["warn", "auto", "off"], default="warn",
+        help="how files not named as masks are treated: 'warn' (default) keeps them "
+             "as images and warns when one looks like a mask; 'auto' reads them and "
+             "treats mask-like ones as masks; 'off' skips the voxel check",
+    )
+    parser.add_argument(
+        "--no-report", dest="report", action="store_false",
+        help="do not write processing_report.md/.json beside the outputs",
+    )
 
     steps = parser.add_argument_group("pipeline steps (override the config)")
     for name, help_text in [
@@ -223,6 +233,12 @@ def _add_filter_command(subparsers) -> None:
     parser.add_argument(
         "--level", choices=["metadata", "volume", "all"], default="all",
         help="which checks to run (default: all)",
+    )
+    parser.add_argument(
+        "--mask-detection", choices=["warn", "auto", "off"], default="warn",
+        help="how files not named as masks are treated: 'warn' (default) keeps them "
+             "as images and warns when one looks like a mask; 'auto' reads them and "
+             "treats mask-like ones as masks; 'off' skips the voxel check",
     )
     parser.add_argument(
         "--preset", choices=["default", "radiomics", "permissive"], default="default",
@@ -391,6 +407,7 @@ def _run_process(args) -> int:
         args.input,
         image_pattern=args.image_pattern,
         mask_pattern=args.mask_pattern,
+        mask_detection=args.mask_detection,
     )
     print(f"Found {len(dataset)} series in {args.input}")
     print(config.describe())
@@ -404,8 +421,16 @@ def _run_process(args) -> int:
         workers=args.workers,
         layout=args.layout,
         skip_existing=args.skip_existing,
+        report=args.report,
     )
     print(f"Processed {len(processed)} of {len(dataset)} series into {args.out}")
+    failures = processed.run_log.get("failures") or []
+    if failures:
+        print(f"{len(failures)} series failed: "
+              + ", ".join(str(item["series_id"]) for item in failures[:5])
+              + (" ..." if len(failures) > 5 else ""))
+    if args.report:
+        print(f"Report: {os.path.join(args.out, 'processing_report.md')}")
     return 0
 
 
@@ -419,7 +444,7 @@ def _run_filter(args) -> int:
 def _filter_directory(args, criteria) -> int:
     from .dataset import Dataset, discard
 
-    dataset = Dataset.from_directory(args.input)
+    dataset = Dataset.from_directory(args.input, mask_detection=args.mask_detection)
     kept = dataset.filter(criteria, level=args.level)
     report = kept.qc_report
 
