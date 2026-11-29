@@ -1316,6 +1316,7 @@ def _process_one_image(
         output_format=config.output_format,
         compress=config.compress,
         save_mask=config.save_mask,
+        dtype=config.dtype,
     )
     return RadiologyImage(
         written,

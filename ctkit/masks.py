@@ -52,8 +52,8 @@ def looks_like_mask(image: Any, max_labels: int = MAX_MASK_LABELS) -> bool:
     control reports for what it is.
     """
     data = np.asanyarray(image.dataobj) if hasattr(image, "dataobj") else np.asanyarray(image)
-    if data.size == 0 or data.dtype == object:
-        return False
+    if data.size == 0 or not (np.issubdtype(data.dtype, np.number) or data.dtype == bool):
+        return False  # empty, or not scalar voxels (RGB, object): not a label map
     sample = _sample(data)
 
     if not _is_label_like(sample, max_labels):

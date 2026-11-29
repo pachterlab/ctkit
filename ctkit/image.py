@@ -250,7 +250,8 @@ class RadiologyImage:
     @property
     def orientation(self) -> str:
         """Anatomical axis codes of the storage order, e.g. ``"RAS"``."""
-        return "".join(nib.orientations.aff2axcodes(self.affine))
+        # An axis with no direction (a degenerate affine) has no code: "?".
+        return "".join(code or "?" for code in nib.orientations.aff2axcodes(self.affine))
 
     @property
     def has_mask(self) -> bool:
@@ -390,6 +391,7 @@ class RadiologyImage:
         device: Optional[str] = None,
         output_dir: Optional[PathArg] = None,
         replace: bool = False,
+        reuse_existing: bool = False,
     ) -> "RadiologyImage":
         """Segment organs with TotalSegmentator and set :attr:`mask`.
 
@@ -400,7 +402,9 @@ class RadiologyImage:
 
         Requires the ``TotalSegmentator`` package. Its files are written to a
         temporary directory and removed once the masks are in memory; pass
-        `output_dir` to write them somewhere that is kept instead.
+        `output_dir` to write them somewhere that is kept instead. With
+        `reuse_existing`, masks an earlier run left in `output_dir` for this
+        image are read instead of segmenting again.
         """
         if organs is None:
             organs = _organs_from_metadata(self.metadata)
@@ -429,6 +433,7 @@ class RadiologyImage:
             device=device,
             modality=str(self.metadata.get("Modality", self.metadata.get("modality", "CT"))),
             output_dir=output_dir,
+            reuse_existing=reuse_existing,
         )
         organ_mask = seg.combine_organ_masks(list(components.values()))
 
@@ -762,6 +767,7 @@ class RadiologyImage:
                 morphological_closing=config.morphological_closing,
                 device=config.device,
                 output_dir=segmentation_dir,
+                reuse_existing=config.reuse_segmentation,
             )
 
         if config.clip:
@@ -910,11 +916,18 @@ class RadiologyImage:
         output_format: OutputFormat = "nifti",
         compress: bool = True,
         save_mask: bool = True,
+        dtype: Optional[str] = None,
     ) -> str:
         """Write the processed image (and mask) — the only write in the pipeline.
 
         `path` may name a file or a directory; a directory gets
         ``<series_id>.nii.gz`` and ``<series_id>_mask.nii.gz``.
+
+        `dtype` (e.g. ``"float32"``, ``"int16"``) is the voxel type written
+        for the image; ``None`` keeps the type it has in memory. Integer types
+        round and saturate to their range, so CT in HU fits ``int16`` exactly
+        once resampling has made it fractional — at a fraction of the size of
+        ``float32``, which compresses poorly. The mask keeps its label type.
 
         Returns the image path written.
         """
@@ -922,8 +935,9 @@ class RadiologyImage:
             name = self.series_id or "image"
             path = os.path.join(path, name)
 
+        image = self.image if dtype is None else _as_dtype(self.image, dtype)
         image_path = save_image(
-            self.image, path, output_format=output_format, compress=compress
+            image, path, output_format=output_format, compress=compress
         )
 
         if save_mask and self.mask is not None:
@@ -1011,6 +1025,41 @@ class RadiologyImage:
     def applied_steps(self) -> list:
         """Names of the steps applied so far, in order."""
         return [entry["step"] for entry in self.history]
+
+    def provenance(self, config: Optional[Any] = None) -> dict:
+        """How this image came to be: input, protocol, steps applied, result.
+
+        A plain dictionary of JSON/YAML-safe values, meant to be written next
+        to a saved image so that one file says exactly how it was made::
+
+            processed = scan.copy().process("tcga-kirc")
+            yaml.safe_dump(processed.provenance("tcga-kirc"))
+
+        `config` is the protocol that was applied, in any form
+        :meth:`process` accepts. With it, the record is enough to rerun
+        :meth:`process` on :attr:`source` and :attr:`mask_source` and get the
+        same image back.
+        """
+        from . import __version__
+
+        record: dict = {
+            "ctkit_version": __version__,
+            "series_id": self.series_id,
+            "source": None if self.source is None else os.fspath(self.source),
+            "mask_source": self.mask_source,
+        }
+        if config is not None:
+            record["config"] = _plain(ProcessingConfig.resolve(config).to_dict())
+        record["steps"] = [_plain(entry) for entry in self.history]
+        if self._loaded:
+            record["result"] = {
+                "shape": list(self.shape),
+                "spacing": [round(value, 6) for value in self.spacing],
+                "orientation": self.orientation,
+                "dtype": str(self.image.get_data_dtype()),
+                "mask_labels": self.labels if self._mask is not None else None,
+            }
+        return record
 
     def filter(self, *args: Any, **kwargs: Any):
         """Not an image operation — defined only to say so.
@@ -1236,3 +1285,30 @@ def _organs_from_metadata(metadata: dict) -> Optional[list]:
         if info and info.get("totalsegmentator_organs"):
             return list(info["totalsegmentator_organs"])
     return None
+
+
+def _plain(value: Any) -> Any:
+    """`value` with NumPy scalars, arrays and tuples made YAML/JSON-safe."""
+    if isinstance(value, dict):
+        return {str(key): _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_plain(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _as_dtype(image: nib.Nifti1Image, dtype: str) -> nib.Nifti1Image:
+    """`image` with its voxels converted to `dtype`, rounding into integer types."""
+    target = np.dtype(dtype)
+    data = np.asanyarray(image.dataobj)
+    if data.dtype == target:
+        return image
+    if np.issubdtype(target, np.integer):
+        info = np.iinfo(target)
+        data = np.clip(np.rint(data), info.min, info.max)
+    converted = nib.Nifti1Image(data.astype(target), image.affine, image.header)
+    converted.set_data_dtype(target)
+    return converted

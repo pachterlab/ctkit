@@ -46,3 +46,30 @@ A protocol is plain data: print it, edit its fields, save it to YAML, and cite
 it in a methods section. {meth}`~ctkit.ProcessingConfig.minimal` and
 {meth}`~ctkit.ProcessingConfig.radiomics` are starting points for protocols of
 your own.
+
+## One image's record
+
+{meth}`~ctkit.RadiologyImage.provenance` describes a single processed image:
+its source and mask, the protocol, every step applied with its parameters, and
+the shape, spacing and orientation that resulted. The values are plain, so the
+record can be written next to the image as YAML or JSON:
+
+```python
+config = ctkit.ProcessingConfig.for_dataset("tcga-kirc", segment=False, dtype="int16")
+processed = ctkit.RadiologyImage("case/imaging.nii.gz",
+                                 mask="case/segmentation.nii.gz").process(config)
+processed.save("case/processed.nii.gz", dtype=config.dtype)
+yaml.safe_dump(processed.provenance(config), open("case/processed.yaml", "w"))
+```
+
+`ProcessingConfig.from_dict(record["config"])` rebuilds the protocol, so the
+record is enough to make the same image again.
+
+## Not segmenting twice
+
+TotalSegmentator is the expensive step. With `segmentation_dir` set, its masks
+are kept, one directory per series; set `reuse_segmentation=True` as well and a
+later run reads them back instead of segmenting again. Masks are reused only
+when they cover the same physical region as the image (TotalSegmentator may
+store them in a different voxel order, which is handled); otherwise
+TotalSegmentator runs as usual.

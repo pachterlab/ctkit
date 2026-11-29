@@ -48,6 +48,7 @@ def segment_organs(
     modality: str = "CT",
     output_dir: Optional[str] = None,
     extra_args: Optional[Sequence[str]] = None,
+    reuse_existing: bool = False,
 ) -> nib.Nifti1Image:
     """Segment `organs` with TotalSegmentator and return their union as a mask.
 
@@ -66,6 +67,7 @@ def segment_organs(
         modality=modality,
         output_dir=output_dir,
         extra_args=extra_args,
+        reuse_existing=reuse_existing,
     )
     return combine_organ_masks(list(components.values()))
 
@@ -82,6 +84,7 @@ def segment_organ_components(
     modality: str = "CT",
     output_dir: Optional[str] = None,
     extra_args: Optional[Sequence[str]] = None,
+    reuse_existing: bool = False,
 ) -> dict:
     """Segment `organs` and return one binary mask per structure.
 
@@ -107,6 +110,14 @@ def segment_organ_components(
         possibly stale rather than silently read back. The returned masks are
         the same either way — note that they are cleaned in memory, so the
         files on disk are the raw network output.
+    reuse_existing:
+        When `output_dir` already holds a mask for every requested structure,
+        read those instead of running TotalSegmentator again, so a cohort can
+        be re-processed (or an interrupted run resumed) without paying for
+        segmentation twice. The files must cover the same physical region as
+        `image` — the output of an earlier run on this image, in any voxel
+        order — or TotalSegmentator is run as usual. Reused masks are cleaned
+        exactly as fresh ones are.
 
     Returns
     -------
@@ -116,6 +127,14 @@ def segment_organ_components(
     """
     if not organs:
         raise ValueError("`organs` must name at least one structure to segment")
+    if reuse_existing and output_dir is not None:
+        reused = load_existing_segmentation(image, organs, output_dir)
+        if reused is not None:
+            logger.info(
+                "Reusing the TotalSegmentator masks already in %s (%s).",
+                output_dir, ", ".join(reused),
+            )
+            return _clean_all(reused, fill_holes, morphological_closing)
     if not totalsegmentator_available():
         raise TotalSegmentatorNotFound(
             "TotalSegmentator is not on the PATH. Install it with "
@@ -203,15 +222,76 @@ def segment_organ_components(
             f"{', '.join(organs)}"
         )
 
-    if fill_holes or morphological_closing:
-        masks = {
-            name: clean_mask(
-                mask, fill_holes=fill_holes, morphological_closing=morphological_closing
-            )
-            for name, mask in masks.items()
-        }
+    return _clean_all(masks, fill_holes, morphological_closing)
 
+
+def _clean_all(masks: dict, fill_holes: bool, morphological_closing: bool) -> dict:
+    if not (fill_holes or morphological_closing):
+        return masks
+    return {
+        name: clean_mask(
+            mask, fill_holes=fill_holes, morphological_closing=morphological_closing
+        )
+        for name, mask in masks.items()
+    }
+
+
+def load_existing_segmentation(
+    image: nib.Nifti1Image,
+    organs: Sequence[str],
+    directory: str,
+    tolerance_mm: float = 1e-2,
+) -> Optional[dict]:
+    """Read per-structure masks an earlier TotalSegmentator run left in `directory`.
+
+    Returns structure name to mask, each on the voxel grid of `image`, or
+    ``None`` when a structure is missing or a file does not cover the same
+    physical region as `image` (which means it belongs to another image). A
+    file stored in a different voxel order — TotalSegmentator writes its own
+    — is resampled onto the image grid, which for the same region is an exact
+    reordering of voxels.
+    """
+    from .masks import _onto
+
+    reference_corners = _world_corners(image.shape[:3], image.affine)
+    masks = {}
+    for organ in organs:
+        path = os.path.join(os.fspath(directory), f"{organ}.nii.gz")
+        if not os.path.exists(path):
+            return None
+        mask = load_spatial_image(path)
+        if sorted(mask.shape[:3]) != sorted(image.shape[:3]):
+            logger.warning(
+                "%s has shape %s but the image is %s; not reusing it.",
+                path, mask.shape, image.shape,
+            )
+            return None
+        corners = _world_corners(mask.shape[:3], mask.affine)
+        if not np.allclose(corners, reference_corners, atol=tolerance_mm):
+            logger.warning(
+                "%s does not cover the same region as the image; not reusing it.", path
+            )
+            return None
+        data = np.asanyarray(mask.dataobj)
+        mask = nib.Nifti1Image(data, mask.affine, mask.header)
+        if not np.allclose(mask.affine, image.affine, atol=1e-4):
+            mask = _onto(mask, image)
+        masks[organ] = nib.Nifti1Image(
+            (np.asanyarray(mask.dataobj) > 0).astype(np.uint8), image.affine
+        )
     return masks
+
+
+def _world_corners(shape: Sequence[int], affine: np.ndarray) -> np.ndarray:
+    """The world coordinates of a grid's eight corner voxels, in a fixed order."""
+    import itertools
+
+    corners = np.array([
+        [0 if not end else size - 1 for end, size in zip(choice, shape)] + [1]
+        for choice in itertools.product((0, 1), repeat=3)
+    ], dtype=float)
+    world = (affine @ corners.T).T[:, :3]
+    return world[np.lexsort(np.round(world, 2).T[::-1])]
 
 
 def combine_organ_masks(masks: Iterable[nib.Nifti1Image]) -> nib.Nifti1Image:

@@ -100,6 +100,9 @@ class QCCriteria:
     # --- volume-level ---
     reject_4d: bool = True
     max_spacing: Optional[float] = 20.0
+    #: Below any real CT voxel; smaller values are a broken header (e.g. 33
+    #: slices said to span under 3 mm), which no resampling can make sense of.
+    min_spacing: Optional[float] = 0.2
     max_in_plane_anisotropy: Optional[float] = 4.0
     require_thickest_axis_is_superior_inferior: bool = False
     #: Fail a "scan" whose voxels look like a segmentation mask (a few
@@ -121,6 +124,7 @@ class QCCriteria:
             min_slices=1,
             max_slice_thickness=None,
             max_spacing=None,
+            min_spacing=None,
             max_in_plane_anisotropy=None,
             exclude_keywords=(),
             reject_mask_like=False,
@@ -235,11 +239,13 @@ def _extract_metadata_fields(metadata: Any) -> dict:
                     return value
         return None
 
+    # Only what describes this series. The protocol and study descriptions
+    # name the whole exam ("6.1 SURVEY-Abdomen Pelvis" is a Philips protocol
+    # whose diagnostic series are not surveys), so a keyword there would drop
+    # every series of the exam, scout and diagnostic alike.
     text_parts = []
     for value in (
         lookup("SeriesDescription", "Series Description", "series_description"),
-        lookup("ProtocolName", "Protocol Name", "protocol_name"),
-        lookup("StudyDescription", "Study Description", "study_description"),
         lookup("ImageType", "Image Type", "image_type"),
     ):
         if value is None:
@@ -337,7 +343,24 @@ def check_volume(
     result.stats["shape"] = tuple(int(s) for s in shape)
     result.stats["spacing"] = zooms
     orientation = nib.orientations.aff2axcodes(image.affine)
-    result.stats["orientation"] = "".join(str(code) for code in orientation)
+    result.stats["orientation"] = "".join(code or "?" for code in orientation)
+    if any(code is None for code in orientation):
+        return result.fail(
+            f"degenerate affine (orientation {result.stats['orientation']}): an axis "
+            "has no direction in space, so the volume cannot be oriented or resampled"
+        )
+
+    voxel_type = image.get_data_dtype()
+    if voxel_type.names is not None or not (
+        np.issubdtype(voxel_type, np.number) or voxel_type == bool
+    ):
+        # RGB secondary captures (screenshots, annotated key images) come out
+        # of DICOM conversion as structured voxels; they are pictures of a scan.
+        result.stats["voxel_type"] = str(voxel_type)
+        return result.fail(
+            f"voxels are {voxel_type} (e.g. RGB), not scalar intensities — "
+            "a secondary capture rather than a reconstructed scan"
+        )
 
     if len(shape) > 3:
         result.stats["is_4d"] = True
@@ -373,6 +396,13 @@ def check_volume(
         result.stats["max_spacing"] = max_spacing
         if criteria.max_spacing is not None and max_spacing > criteria.max_spacing:
             result.fail(f"voxel spacing {max_spacing:g} mm > {criteria.max_spacing:g} mm")
+        min_spacing = min(zooms)
+        result.stats["min_spacing"] = min_spacing
+        if criteria.min_spacing is not None and min_spacing < criteria.min_spacing:
+            result.fail(
+                f"voxel spacing {min_spacing:g} mm < {criteria.min_spacing:g} mm "
+                "(implausible; the header is probably wrong)"
+            )
 
     if len(shape) >= 3:
         canonical_zooms = np.asarray(

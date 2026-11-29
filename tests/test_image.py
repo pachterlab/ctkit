@@ -181,6 +181,58 @@ class TestSegment:
             )
         assert "may be left over" in caplog.text
 
+    def test_reuse_existing_skips_the_run(self, fake_totalsegmentator, image, tmp_path):
+        destination = tmp_path / "segmentations"
+        image.copy().segment(organs=["kidney_left"], output_dir=str(destination), replace=True)
+        assert len(fake_totalsegmentator) == 1
+
+        reused = image.copy().segment(
+            organs=["kidney_left"], output_dir=str(destination), replace=True,
+            reuse_existing=True,
+        )
+        assert len(fake_totalsegmentator) == 1  # not run again
+        assert reused.has_mask
+
+    def test_reuse_reads_a_file_in_another_voxel_order(self, monkeypatch, image, tmp_path):
+        """TotalSegmentator can write its masks flipped relative to the input."""
+        from ctkit import segmentation as seg
+
+        monkeypatch.setattr(seg, "totalsegmentator_available", lambda: False)
+        destination = tmp_path / "segmentations"
+        destination.mkdir()
+        mask = np.zeros(image.shape, dtype=np.uint8)
+        mask[2:6, 3:9, 4:7] = 1
+        # The same voxels, stored with the first axis reversed.
+        flipped = nib.Nifti1Image(mask[::-1].copy(), image.affine @ np.array([
+            [-1, 0, 0, image.shape[0] - 1], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1],
+        ]))
+        nib.save(flipped, str(destination / "kidney_left.nii.gz"))
+
+        segmented = image.copy().segment(
+            organs=["kidney_left"], output_dir=str(destination), replace=True,
+            reuse_existing=True, fill_holes=False, morphological_closing=False,
+        )
+        np.testing.assert_array_equal(segmented.mask_array > 0, mask > 0)
+
+    def test_reuse_refuses_a_file_from_another_image(
+        self, fake_totalsegmentator, image, tmp_path, caplog
+    ):
+        destination = tmp_path / "segmentations"
+        destination.mkdir()
+        shifted = np.array(image.affine)
+        shifted[:3, 3] += 50.0
+        nib.save(
+            nib.Nifti1Image(np.ones(image.shape, dtype=np.uint8), shifted),
+            str(destination / "kidney_left.nii.gz"),
+        )
+        with caplog.at_level("WARNING"):
+            image.copy().segment(
+                organs=["kidney_left"], output_dir=str(destination), replace=True,
+                reuse_existing=True,
+            )
+        assert "same region" in caplog.text
+        assert len(fake_totalsegmentator) == 1  # fell back to running it
+
     def test_config_segmentation_dir_is_per_series(
         self, fake_totalsegmentator, image, tmp_path
     ):
@@ -566,3 +618,80 @@ class TestGeometryConversions:
         assert stats["series_id"] == "synthetic"
         assert stats["mask_labels"] == [1, 2]
         assert stats["shape"] == image.shape
+
+
+class TestProvenance:
+    def test_records_config_steps_and_result(self, image):
+        import yaml
+
+        config = ProcessingConfig(target_shape=(8, 8, 4), clip_min=-100)
+        processed = image.copy().process(config)
+        record = processed.provenance(config)
+        assert ProcessingConfig.from_dict(record["config"]) == config
+        assert [step["step"] for step in record["steps"]] == processed.applied_steps
+        assert record["result"]["shape"] == list(processed.shape)
+        # Plain values only, so it survives a YAML round trip unchanged.
+        assert yaml.safe_load(yaml.safe_dump(record)) == record
+
+    def test_config_rebuilds_the_same_image(self, image):
+        config = ProcessingConfig(target_shape=(8, 8, 4))
+        first = image.copy().process(config)
+        rebuilt = ProcessingConfig.from_dict(first.provenance(config)["config"])
+        second = image.copy().process(rebuilt)
+        np.testing.assert_array_equal(first.array, second.array)
+
+
+class TestSaveDtype:
+    def test_int16_rounds(self, image, tmp_path):
+        processed = image.copy().process(ProcessingConfig(target_shape=(8, 8, 4)))
+        path = processed.save(str(tmp_path / "out.nii.gz"), dtype="int16", save_mask=False)
+        written = nib.load(path)
+        assert written.get_data_dtype() == np.int16
+        np.testing.assert_array_equal(
+            np.asanyarray(written.dataobj), np.rint(processed.array).astype(np.int16)
+        )
+
+    def test_default_keeps_the_in_memory_type(self, image, tmp_path):
+        path = image.save(str(tmp_path / "out.nii.gz"), save_mask=False)
+        assert nib.load(path).get_data_dtype() == image.image.get_data_dtype()
+
+    def test_dataset_process_uses_config_dtype(self, cohort_dir, tmp_path):
+        from ctkit import Dataset
+
+        out = tmp_path / "out"
+        Dataset(str(cohort_dir)).process(
+            ProcessingConfig(target_shape=(8, 8, 4), dtype="int16"), out_dir=str(out)
+        )
+        written = [nib.load(path) for path in out.glob("*/imaging.nii.gz")]
+        assert written and all(image.get_data_dtype() == np.int16 for image in written)
+
+    def test_bad_dtype_is_rejected(self):
+        with pytest.raises(ValueError, match="dtype"):
+            ProcessingConfig(dtype="not-a-type")
+
+
+class TestRGBVolume:
+    def test_rgb_loads_and_fails_qc(self):
+        from ctkit import check_volume
+        from ctkit.masks import looks_like_mask
+
+        rgb_type = np.dtype([("R", "u1"), ("G", "u1"), ("B", "u1")])
+        data = np.zeros((16, 16, 30), dtype=rgb_type)
+        image = nib.Nifti1Image(data, np.eye(4))
+        assert looks_like_mask(image) is False
+        result = check_volume(image)
+        assert not result.passed and "RGB" in result.reason
+
+
+class TestDegenerateAffine:
+    """dcm2niix can write an axis with no direction (zero slice spacing); nibabel
+    then reports no axis code for it. Such affines cannot be built in memory, so
+    the axis codes are faked."""
+
+    def test_orientation_and_qc(self, image, monkeypatch):
+        from ctkit import check_volume
+
+        monkeypatch.setattr(nib.orientations, "aff2axcodes", lambda *_a, **_k: ("L", "A", None))
+        assert image.orientation == "LA?"
+        result = check_volume(image.image)
+        assert not result.passed and "degenerate" in result.reason

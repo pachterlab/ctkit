@@ -279,3 +279,26 @@ class TestFeatures:
     def test_absent_labels_are_reported(self, image):
         with pytest.raises(ValueError, match="none of the labels"):
             image.radiomics(labels=[7, 8])
+
+
+def test_qc_rejects_implausibly_small_spacing():
+    import nibabel as nib
+    import numpy as np
+
+    from ctkit import check_volume
+
+    data = (np.random.rand(16, 16, 33) * 400 - 200).astype("float32")
+    image = nib.Nifti1Image(data, np.diag([0.78, 0.78, 0.078, 1.0]))
+    result = check_volume(image)
+    assert not result.passed and "implausible" in result.reason
+
+
+def test_exam_level_text_does_not_exclude_a_series():
+    """A protocol named "SURVEY" holds diagnostic series as well as the survey."""
+    from ctkit import check_series_metadata
+
+    row = {"Modality": "CT", "SeriesDescription": "CT AB/PEL KIDNEY PROTOCOL",
+           "ProtocolName": "6.1 SURVEY-Abdomen Pelvis", "Number of Images": 108}
+    assert check_series_metadata(row).passed
+    scout = dict(row, SeriesDescription="Survey")
+    assert not check_series_metadata(scout).passed

@@ -55,6 +55,9 @@ class ProcessingConfig:
     #: temporary directory and deletes them once the masks are in memory; a
     #: path keeps them, one subdirectory per series.
     segmentation_dir: Optional[str] = None
+    #: Read the masks a previous run left in ``segmentation_dir`` instead of
+    #: running TotalSegmentator again, when they cover the same image.
+    reuse_segmentation: bool = False
 
     # ---- 3. intensity clipping ----------------------------------------
     clip: bool = True
@@ -106,6 +109,8 @@ class ProcessingConfig:
     output_format: OutputFormat = "nifti"
     compress: bool = True
     save_mask: bool = True
+    #: Voxel type of the saved image. ``"int16"`` holds CT in HU exactly
+    #: (rounded) at a fraction of the size of ``"float32"``.
     dtype: str = "float32"
 
     # ---- radiomics -------------------------------------------------------
@@ -176,6 +181,15 @@ class ProcessingConfig:
                 "e.g. ['kidney_left', 'kidney_right']). "
                 "See ProcessingConfig.for_dataset() for curated per-collection values."
             )
+        try:
+            import numpy as np
+
+            np.dtype(self.dtype)
+        except TypeError:
+            raise ValueError(
+                f"dtype must be a NumPy type name such as 'float32' or 'int16', "
+                f"got {self.dtype!r}"
+            ) from None
         if len(self.target_spacing) != 3:
             raise ValueError(
                 f"target_spacing must have 3 entries, got {self.target_spacing!r}"
